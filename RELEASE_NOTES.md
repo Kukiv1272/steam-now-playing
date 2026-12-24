@@ -1,13 +1,13 @@
-v1.3.3 — covers for Korean/Japanese/Chinese track names
+v1.3.4 — covers for messy YouTube Music titles
 
-Cover search results (Yandex Music / iTunes / Deezer) are verified
-against the track's artist and album/title. The text normalization
-stripped everything except Latin, Cyrillic and digits — so a CJK
-title normalized to an empty string, the comparison always failed,
-and every found cover was rejected. Such tracks never got a cover.
+YouTube Music often names tracks awkwardly: "Artist - Track (album 2026)",
+"Original / Cover - (cover)". The cover search used the raw title, so
+nothing matched and the showcase kept showing the PREVIOUS track's card.
 
-Korean (hangul, jungbun), kana and CJK ideographs are now kept in
-the comparison (separators like "・" still fold to spaces). Verified
-live: an iTunes cover was found and uploaded for a Korean track.
+Cover lookup now runs on cleaned title variants: bracket annotations
+((cover), (feat...)) are stripped, a duplicated artist prefix is removed,
+and "X / Y" is tried as two separate names. Plain titles are unchanged.
+Verified live: "MellSher - Татухи (БАР-2, альбом 2026)" now finds its
+Yandex Music cover.
 
 Also synced the bundled daemon copy (scripts/plugin-showcase.js).
