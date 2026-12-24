@@ -1,14 +1,11 @@
-v1.3.1 — fixes from the code review of the v1.3.0 port
+v1.3.2 — no broken character in long statuses
 
-- updater: the ZIP download now falls back to the auto-detected proxy when
-  GitHub is unreachable directly (same as the API checks); the per-attempt
-  AbortSignal no longer expires between the direct and proxied tries.
-- sources: persistent ListenBrainz errors (e.g. HTTP 404 — no such user)
-  no longer spam the log every poll: after 5 in a row the source is
-  disabled until restart or until LISTENBRAINZ_USERNAME changes (.env
-  hot-reload turns it back on). Network-blocked ListenBrainz keeps the
-  1/2/5 min backoff.
-- covers: the in-memory cover lookup cache is capped (500 entries), as the
-  old fallback cache was.
-- cleanup: dead code and stale comments removed (unused export, unused
-  variable, wrong env var named in a comment).
+Steam truncates the "Playing ..." game name (game_extra_info) by BYTES
+(~64), without respecting UTF-8 character boundaries. Cyrillic letters
+are 2 bytes each and "•" is 3, so a long status was cut in the middle
+of a letter and the profile showed a diamond replacement character
+instead of the artist name.
+
+The bot now truncates the status itself at a character boundary with a
+safety margin: no half-letters ever reach Steam. Long names are still
+shortened (that's Steam's hard limit), but always cleanly.
