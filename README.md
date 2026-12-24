@@ -8,7 +8,7 @@
 
 - **Статус профиля** обновляется при смене трека и сбрасывается на паузе
 - **Витрина-карточка** (экспериментально): бот рисует карточку (обложка, название, артист, альбом), заливает в «Иллюстрации» и привязывает к витрине. Три ориентации: обычная 630×800, `wide` 2400×800 (растяжка по ширине витрины), `vertical` 630×1200 (по высоте)
-- **Обложки**: last.fm → iTunes → Cover Art Archive → своя `DEFAULT_COVER` → градиент
+- **Обложки**: источник скробблинга → Яндекс.Музыка → iTunes → Deezer → своя `DEFAULT_COVER` → градиент (обложка проверяется по исполнителю и альбому/названию)
 - **Кэш** обложек и карточек в `cache/` — повторные треки не скачиваются и не рендерятся
 - Чистятся только арты бота (невидимая zero-width подпись), личные иллюстрации не трогаются
 - Хот-релоад `.env` без перезапуска; языки ru/en
@@ -17,7 +17,7 @@
 
 - Windows (бот кроссплатформенный, но лончеры под cmd)
 - Node.js 18+ — если нет, `start-bot.bat` предложит скачать portable LTS в папку `node`
-- Аккаунт last.fm или stats.fm со скробблером — иначе боту неоткуда взять трек
+- Аккаунт stats.fm / last.fm / ListenBrainz со скробблером — иначе боту неоткуда взять трек
 
 ## Быстрый старт
 
@@ -53,28 +53,31 @@ gh release create vX.Y.Z --target master --title "vX.Y.Z" --notes "что нов
 
 ## Регистрация на сервисах
 
-Приоритет источников: **stats.fm → last.fm**, нужен хотя бы один. Без регистрации и скробблера боту неоткуда брать трек.
+Приоритет источников: **stats.fm → ListenBrainz → last.fm**, нужен хотя бы один. Без регистрации и скробблера боту неоткуда брать трек. ListenBrainz дополняет остальные: если там «играет сейчас» — трек берётся оттуда; если не играет, но последнее прослушивание свежее 30 минут — это считается паузой.
 
 **stats.fm** — [app.stats.fm](https://app.stats.fm): Sign up через email или Google. Ник виден в адресе профиля `app.stats.fm/ник`. В настройках профиля (Sources) подключи Spotify — в один клик. Без подписки stats.fm синхронизирует только Spotify: если слушаешь не в нём, подключи last.fm-скробблер.
 
 **last.fm** — [last.fm/join](https://www.last.fm/join): email, ник, пароль (можно через мобильное приложение). Ник виден в адресе профиля `last.fm/user/ник`. Подключи скробблер — то, что играет, в last.fm сообщают внешние сервисы: YouTube Music / Spotify / Яндекс Музыка через браузерное расширение, на телефоне — Pano Scrobbler или похожий. Свой API key не обязателен (встроен в бота); свой на случай лимитов: [last.fm/api/account/create](https://www.last.fm/api/account/create) → `LASTFM_API_KEY`.
+
+**ListenBrainz** (опционально) — [listenbrainz.org](https://listenbrainz.org): email, ник. Скробблеры: official ListenBrainz browser extension, или дублирование из last.fm (Settings → «Import from Last.fm»). Ник виден в адресе профиля `listenbrainz.org/user/ник`.
 
 Ники впиши в `.env` (или в настройках меню) — хот-релоад подхватит без перезапуска:
 
 ```env
 LASTFM_USERNAME=твой_ник
 STATSFM_USERNAME=твой_ник
+LISTENBRAINZ_USERNAME=твой_ник
 ```
 
 ## Настройка
 
 Всё — в `.env` (создаётся из `.env.example`, внутри комментарии к каждому параметру). Главное:
 
-- `LASTFM_USERNAME` / `STATSFM_USERNAME` — хотя бы один источник
+- `LASTFM_USERNAME` / `STATSFM_USERNAME` / `LISTENBRAINZ_USERNAME` — хотя бы один источник
 - `SHOWCASE_ENABLED`, `SHOWCASE_TYPE` (22 = избранная иллюстрация, 13 = сетка 2×2), `SHOWCASE_STRETCH` (wide / vertical / none), `SHOWCASE_SLOT` — витрина должна быть добавлена на профиле заранее
 - `SHOWCASE_DEDUP` (track — карточка на каждый трек, album — реже заливок), `SHOWCASE_CLEAR_ON_EXIT`, `SHOWCASE_MIN_INTERVAL_MS`
 - `POLL_INTERVAL_MS`, `STATUS_TEMPLATE` ({title} / {artist} / {album} / {source}), `LANG=ru|en`
-- Прокси для заблокированных регионов: `LASTFM_PROXY` (только last.fm), `UPDATE_PROXY` (GitHub)
+- Прокси для заблокированных регионов определяется автоматически (перебор локальных портов v2rayN/clash); явно — `LASTFM_PROXY` (только last.fm), `UPDATE_PROXY` (GitHub), иначе используется автопоиск
 - Steam-креды опциональны: без них вход по QR-коду; `STEAM_SHARED_SECRET` из SDA — код 2FA генерится сам. Войти заранее, не запуская бот: меню → Settings → **9. Steam login** — токен сохранится в `tokens.json`
 
 Смена ориентации или размеров карточки (`CARD_WIDTH`/`CARD_HEIGHT`) меняет ключ кэша — карточки перерисуются и перезальются, старые подчистятся.
@@ -99,7 +102,10 @@ src/
   config.js     — читает .env, хот-релоад
   i18n.js       — строки ru/en
   first-run.js  — мастер первого запуска (язык, ники, витрина)
-  sources.js    — stats.fm + last.fm → единый track object, обложки
+  sources.js    — stats.fm + ListenBrainz + last.fm → единый track object
+  covers.js     — поиск обложек: Яндекс.Музыка → iTunes → Deezer
+  proxy.js      — автоопределение локального прокси, фолбэки
+  net.js        — JSON-запросы через HTTP/SOCKS5-прокси
   steam.js      — вход (QR/пароль/токен), steam-user, статус
   card.js       — генерация карточки (@napi-rs/canvas), три макета
   showcase.js   — заливка в artwork showcase, витрина, чистка

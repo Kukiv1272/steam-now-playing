@@ -98,6 +98,11 @@ function buildConfig() {
     statsfm: {
       username: process.env.STATSFM_USERNAME || "",
     },
+    // ListenBrainz — второй источник "сейчас играет" (plugiwn-логика):
+    // playing-now, а если не играет — последнее прослушивание не старше 30 мин
+    listenbrainz: {
+      username: process.env.LISTENBRAINZ_USERNAME || "",
+    },
     pollMs: parseInt(process.env.POLL_INTERVAL_MS || "5000", 10),
     showcase: {
       enabled: process.env.SHOWCASE_ENABLED === "true",

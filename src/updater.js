@@ -34,25 +34,31 @@ function proxy() {
   return process.env.UPDATE_PROXY || config.lastfm.proxy || "";
 }
 
-// GET к api.github.com с User-Agent и прокси
+// GitHub из некоторых сетей не проходит напрямую: если прокси задан явно —
+// используем его, иначе пробуем прямой запрос и при сетевой ошибке — любой
+// обнаруженный локальный прокси (src/proxy.js).
 async function gh(pathname, opts = {}) {
+  const { detectProxy, withProxyFallback } = await import("./proxy.js");
   const headers = {
     "User-Agent": "steam-now-playing",
     Accept: "application/vnd.github+json",
     ...opts.headers,
   };
-  const p = proxy();
-  if (p) {
-    const { ProxyAgent } = await import("undici");
-    opts.dispatcher = new ProxyAgent(p);
-  }
-  const res = await fetch(`https://api.github.com${pathname}`, {
-    ...opts,
-    headers,
-    signal: opts.signal || AbortSignal.timeout(15000),
-  });
-  if (!res.ok) throw new Error(`GitHub API HTTP ${res.status}`);
-  return res.json();
+  const signal = opts.signal || AbortSignal.timeout(15000);
+  const explicit = proxy();
+  const run = async (p) => {
+    const fetchOpts = { ...opts, headers, signal };
+    if (p) {
+      const { ProxyAgent } = await import("undici");
+      fetchOpts.dispatcher = new ProxyAgent(p);
+    }
+    const res = await fetch(`https://api.github.com${pathname}`, fetchOpts);
+    if (!res.ok) throw new Error(`GitHub API HTTP ${res.status}`);
+    return res.json();
+  };
+  if (explicit) return run(explicit);
+  const auto = await detectProxy();
+  return withProxyFallback(run, auto);
 }
 
 function run(cmd, args) {

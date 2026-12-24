@@ -89,7 +89,7 @@ export async function uploadShowcaseArtwork(community, buffer) {
   data.visibility = "0"; // public
   data.agree_terms = "on";
 
-  const { res } = await req(community, "POST", {
+  const postOpts = {
     uri: action,
     formData: {
       ...data,
@@ -99,7 +99,28 @@ export async function uploadShowcaseArtwork(community, buffer) {
       },
     },
     followRedirect: false,
-  });
+  };
+  // Файл уходит не на steamcommunity, а на UGC-ingest
+  // (depot-ingest.discovery.steamserver.net). Из некоторых сетей этот хост не
+  // проходит TLS напрямую ("invalid session id"), поэтому, если задан прокси,
+  // шлём загрузку через него. Значение читаем из окружения в момент вызова,
+  // чтобы демон подхватывал смену настройки без перезапуска.
+  const uploadProxy = process.env.SNP_PROXY || "";
+  const isCommunity = /steamcommunity\.com/i.test(action);
+  if (uploadProxy && !isCommunity) {
+    postOpts.proxy = uploadProxy;
+  }
+  const postOnce = () => req(community, "POST", postOpts);
+  let res;
+  try {
+    ({ res } = await postOnce());
+  } catch (e) {
+    // Прокси недоступен (не запущен/другой порт) — пробуем напрямую.
+    const proxyDead = postOpts.proxy && /ECONNREFUSED|ECONNRESET|EHOSTUNREACH|ETIMEDOUT|socket hang up/i.test(String(e?.message));
+    if (!proxyDead) throw e;
+    delete postOpts.proxy;
+    ({ res } = await postOnce());
+  }
 
   const loc = res.headers?.location || "";
   const idMatch = loc.match(/id=(\d+)/) || (res.body ? String(res.body).match(/filedetails\/\?id=(\d+)/) : null);

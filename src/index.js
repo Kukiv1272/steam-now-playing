@@ -201,11 +201,14 @@ async function main() {
   // Диагностика сети: доступны ли источники (с учётом прокси из .env)
   if (process.argv.includes("--check-sites")) {
     const { ProxyAgent } = await import("undici");
-    const p = process.env.UPDATE_PROXY || config.lastfm.proxy || "";
+    const { detectProxy } = await import("./proxy.js");
+    const p = process.env.UPDATE_PROXY || config.lastfm.proxy || (await detectProxy());
     const dispatcher = p ? new ProxyAgent(p) : undefined;
     const targets = [
       ["stats.fm API", "https://api.stats.fm/api/v1/users/1", false],
       ["last.fm API", `https://ws.audioscrobbler.com/2.0/?method=user.getrecenttracks&user=${encodeURIComponent(config.lastfm.username || "rj")}&api_key=${config.lastfm.apiKey}&format=json&limit=1`, true],
+      ["ListenBrainz API", "https://api.listenbrainz.org/1/user/nonexistent_user_check/playing-now", true],
+      ["Yandex Music API", "https://api.music.yandex.net/search?text=a&type=track&page=0", false],
       ["Steam community", "https://steamcommunity.com/", false],
       ["Steam store", "https://store.steampowered.com/", false],
       ["GitHub API", "https://api.github.com/rate_limit", true],

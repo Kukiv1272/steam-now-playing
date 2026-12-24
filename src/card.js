@@ -1,6 +1,8 @@
 import fs from "node:fs";
+import path from "node:path";
 import https from "node:https";
 import crypto from "node:crypto";
+import { fileURLToPath } from "node:url";
 import { createCanvas, GlobalFonts, loadImage } from "@napi-rs/canvas";
 import { config } from "./config.js";
 import { t } from "./i18n.js";
@@ -20,12 +22,17 @@ import { t } from "./i18n.js";
 // после изменения дизайна карточки перерисовываются и перезаливаются.
 export const CARD_VERSION = "v7";
 
-const CACHE_DIR = new URL("../cache/covers/", import.meta.url);
-const CARD_CACHE_DIR = new URL("../cache/cards/", import.meta.url);
+// Кеш по умолчанию — рядом с ботом (cache/covers, cache/cards). Плагин
+// Millennium переназначает его через SNP_CACHE_DIR в <millennium>\cache\snp,
+// чтобы путь не зависел от места установки Steam/Millennium.
+const CACHE_BASE =
+  process.env.SNP_CACHE_DIR || fileURLToPath(new URL("../cache/", import.meta.url));
+const CACHE_DIR = path.join(CACHE_BASE, "covers");
+const CARD_CACHE_DIR = path.join(CACHE_BASE, "cards");
 
 function coverCachePath(url) {
   const hash = crypto.createHash("sha1").update(url).digest("hex").slice(0, 20);
-  return new URL(`${hash}.img`, CACHE_DIR);
+  return path.join(CACHE_DIR, `${hash}.img`);
 }
 
 // Returns Buffer of the cover image, downloading once and caching by URL.
@@ -432,15 +439,15 @@ export async function getCard(track) {
     )
     .digest("hex")
     .slice(0, 24);
-  const path = new URL(`${key}.png`, CARD_CACHE_DIR);
+  const cardPath = path.join(CARD_CACHE_DIR, `${key}.png`);
   try {
-    return fs.readFileSync(path);
+    return fs.readFileSync(cardPath);
   } catch {}
 
   const png = await generateCard(track);
   try {
     fs.mkdirSync(CARD_CACHE_DIR, { recursive: true });
-    fs.writeFileSync(path, png);
+    fs.writeFileSync(cardPath, png);
   } catch {}
   return png;
 }

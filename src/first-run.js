@@ -44,7 +44,7 @@ export async function ensureLanguage() {
   );
 }
 
-// Ввод ников источников: last.fm и stats.fm. Enter — пропустить, поле
+// Ввод ников источников: last.fm, stats.fm и ListenBrainz. Enter — пропустить, поле
 // остаётся пустым в .env. Мастер срабатывает один раз (маркер SETUP_DONE).
 // Уже заполненные поля при пропуске не затираются.
 export async function ensureNicknames() {
@@ -54,6 +54,7 @@ export async function ensureNicknames() {
   const fields = [
     ["LASTFM_USERNAME", "nickname_lastfm_prompt"],
     ["STATSFM_USERNAME", "nickname_statsfm_prompt"],
+    ["LISTENBRAINZ_USERNAME", "nickname_lb_prompt"],
   ];
 
   const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
