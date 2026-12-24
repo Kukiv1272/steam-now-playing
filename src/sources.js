@@ -59,6 +59,8 @@ const SOCKS_PORT = 10808;
 let statsfmDisabledFor = null;
 let statsfmFails = 0;
 let lastfmFails = 0;
+let lbDisabledFor = null;
+let lbFails = 0;
 
 export async function getNowPlaying() {
   const proxy = await detectProxy();
@@ -83,8 +85,11 @@ export async function getNowPlaying() {
     }
   }
 
-  // ListenBrainz: "играет сейчас" или последнее прослушивание (<=30 мин)
-  if (config.listenbrainz.username && lbAvailable()) {
+  // ListenBrainz: "играет сейчас" или последнее прослушивание (<=30 мин).
+  // Постоянные ошибки (например 404 — нет такого ника) не должны спамить
+  // каждый опрос: после 5 подряд источник отключается до перезапуска
+  // (или до смены LISTENBRAINZ_USERNAME в .env — хот-релоад включает обратно)
+  if (config.listenbrainz.username && lbDisabledFor !== config.listenbrainz.username && lbAvailable()) {
     try {
       const { pollListenbrainz } = await import("./listenbrainz.js");
       const socks = `socks5://127.0.0.1:${SOCKS_PORT}`;
@@ -106,6 +111,7 @@ export async function getNowPlaying() {
       }
       if (lastErr) throw lastErr;
       lbRetryStep = 0;
+      lbFails = 0;
       if (lb && lb.playing) return withCover(lb, proxy);
       if (lb && !candidate) candidate = lb;
     } catch (e) {
@@ -113,7 +119,12 @@ export async function getNowPlaying() {
         const wait = lbMarkBlocked();
         console.log(`[ListenBrainz] ${t("lb_unavailable", { message: e.message, minutes: Math.round(wait / 60000) })}`);
       } else if (!candidate) {
-        console.error("[ListenBrainz]", e.message);
+        lbFails++;
+        if (lbFails === 1 || lbFails % 60 === 0) console.error("[ListenBrainz]", e.message);
+        if (lbFails >= 5) {
+          lbDisabledFor = config.listenbrainz.username;
+          console.error(`[ListenBrainz] ${t("lb_disabled", { user: config.listenbrainz.username })}`);
+        }
       }
     }
   }

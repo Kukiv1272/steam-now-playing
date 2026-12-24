@@ -8,6 +8,15 @@ import { fetchJson } from "./net.js";
 // кэшируются по ключу "исполнитель|альбом|трек".
 
 const coverCache = new Map();
+const COVER_CACHE_MAX = 500;
+
+// Кеш ограничен: при долгоживущем боте не должен расти бесконечно.
+function coverCacheSet(key, value) {
+  if (coverCache.size >= COVER_CACHE_MAX && !coverCache.has(key)) {
+    coverCache.delete(coverCache.keys().next().value);
+  }
+  coverCache.set(key, value);
+}
 
 function normText(value) {
   return String(value || "")
@@ -31,7 +40,7 @@ function hasAllTokens(hay, needle) {
 
 // Совпадает ли исполнитель результата с одним из исполнителей трека.
 // Сравниваем и с пробелами, и без (DJHRNYHORSE == DJ HRNYHORSE).
-export function artistMatches(resultArtist, artists) {
+function artistMatches(resultArtist, artists) {
   const flat = normText(resultArtist).replace(/ /g, "");
   return artists.some((a) => {
     if (hasAllTokens(resultArtist, a)) return true;
@@ -137,7 +146,7 @@ export async function resolveCover(track, proxy) {
 
   const yandex = await yandexCover(terms, artists, names, title);
   if (yandex) {
-    coverCache.set(key, yandex);
+    coverCacheSet(key, yandex);
     console.log(`[cover] yandex: ${lead} — ${album || title}`);
     return { ...track, coverUrl: yandex };
   }
@@ -154,7 +163,7 @@ export async function resolveCover(track, proxy) {
         if (!albumTextMatches(r.collectionName, names)) continue;
         const url = itunesArtwork(r);
         if (!url) continue;
-        coverCache.set(key, url);
+        coverCacheSet(key, url);
         console.log(`[cover] itunes album: ${r.artistName} — ${r.collectionName}`);
         return { ...track, coverUrl: url };
       }
@@ -168,7 +177,7 @@ export async function resolveCover(track, proxy) {
     const term = `${lead} ${title}`.trim();
     const url = await deezerTrackCover(term, proxy, artists, title);
     if (url) {
-      coverCache.set(key, url);
+      coverCacheSet(key, url);
       console.log(`[cover] deezer track: ${term.slice(0, 40)}`);
       return { ...track, coverUrl: url };
     }
@@ -177,7 +186,7 @@ export async function resolveCover(track, proxy) {
   for (const term of terms) {
     const url = await deezerAlbumCover(term, proxy, artists, names);
     if (url) {
-      coverCache.set(key, url);
+      coverCacheSet(key, url);
       console.log(`[cover] deezer album: ${term.slice(0, 40)}`);
       return { ...track, coverUrl: url };
     }
@@ -196,13 +205,13 @@ export async function resolveCover(track, proxy) {
         if (!hasAllTokens(r.trackName, title)) continue;
         const url = itunesArtwork(r);
         if (!url) continue;
-        coverCache.set(key, url);
+        coverCacheSet(key, url);
         console.log(`[cover] itunes song: ${r.artistName} — ${r.trackName}`);
         return { ...track, coverUrl: url };
       }
     } catch {}
   }
 
-  coverCache.set(key, "");
+  coverCacheSet(key, "");
   return track;
 }

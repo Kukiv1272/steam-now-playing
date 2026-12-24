@@ -44,10 +44,11 @@ async function gh(pathname, opts = {}) {
     Accept: "application/vnd.github+json",
     ...opts.headers,
   };
-  const signal = opts.signal || AbortSignal.timeout(15000);
   const explicit = proxy();
   const run = async (p) => {
-    const fetchOpts = { ...opts, headers, signal };
+    // сигнал — на каждую попытку: retry через прокси не должен доставать
+    // уже протухший AbortSignal первой попытки
+    const fetchOpts = { ...opts, headers, signal: AbortSignal.timeout(15000) };
     if (p) {
       const { ProxyAgent } = await import("undici");
       fetchOpts.dispatcher = new ProxyAgent(p);
@@ -196,19 +197,24 @@ export async function performUpdate() {
 // Скачивает ZIP: релиза (если есть) или дефолтной ветки (fallback).
 // zipball_url релиза — абсолютная ссылка на api.github.com, редиректит сам.
 async function downloadZip(release) {
-  const opts = {
-    headers: { "User-Agent": "steam-now-playing" },
-    signal: AbortSignal.timeout(60000),
-  };
-  const p = proxy();
-  if (p) {
-    const { ProxyAgent } = await import("undici");
-    opts.dispatcher = new ProxyAgent(p);
-  }
+  const { detectProxy, withProxyFallback } = await import("./proxy.js");
   const url = release?.zipballUrl || `https://api.github.com/repos/${REPO}/zipball`;
-  const res = await fetch(url, opts);
-  if (!res.ok) throw new Error(`GitHub HTTP ${res.status}`);
-  return Buffer.from(await res.arrayBuffer());
+  const run = async (p) => {
+    const opts = {
+      headers: { "User-Agent": "steam-now-playing" },
+      signal: AbortSignal.timeout(60000),
+    };
+    if (p) {
+      const { ProxyAgent } = await import("undici");
+      opts.dispatcher = new ProxyAgent(p);
+    }
+    const res = await fetch(url, opts);
+    if (!res.ok) throw new Error(`GitHub HTTP ${res.status}`);
+    return Buffer.from(await res.arrayBuffer());
+  };
+  const explicit = proxy();
+  if (explicit) return run(explicit);
+  return withProxyFallback(run, await detectProxy());
 }
 
 // Распаковка через встроенный PowerShell Expand-Archive (Windows)
