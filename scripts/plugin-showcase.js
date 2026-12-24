@@ -1,36 +1,16 @@
 #!/usr/bin/env node
-// Хелпер для Millennium-плагина (millennium-snp-plugin): заливает карточку
-// в витрину профиля и чистит арты. Запускается плагином по необходимости,
-// использует логику бота: src/steam.js (сессия), src/card.js (рендер),
-// src/showcase.js (upload/showcase/cleanup).
-//
-// Команды:
-//   upload --artist A --title T [--album X] [--cover URL]
-//          [--type 22|13] [--stretch wide|vertical|none] [--slot 0]
-//          [--dedup album|track] [--force]
-//   cleanup               удалить все арты бота из галереи
-//   cache-size            {"files":N,"bytes":M}
-//   clear-cache           удалить файлы кеша карточек
-//   state                 текущее состояние последней операции (JSON)
+
 import fs from "node:fs";
 import os from "node:os";
 import net from "node:net";
 import https from "node:https";
 import path from "node:path";
+import { spawn, execFile } from "node:child_process";
 import { fileURLToPath } from "node:url";
-
-// Steam community периодически отдаёт EPROTO "invalid session id", если TLS
-// пытается переиспользовать сессию (та же болячка, что чинили в card.js).
-// Отключаем кеш сессий и keep-alive у глобального агента.
-https.globalAgent.options.maxCachedSessions = 0;
-https.globalAgent.options.keepAlive = false;
 
 const ROOT = fileURLToPath(new URL("..", import.meta.url));
 const TOKENS_FILE = path.join(ROOT, "tokens.json");
 
-// Кеш по умолчанию — рядом с ботом. Плагин позже переназначает его в
-// <millennium>\cache\snp (путь приходит в snp-config.json от Lua), поэтому
-// пути держим изменяемыми и применяем конфиг до загрузки card.js.
 let CACHE_ROOT = path.join(ROOT, "cache");
 let CACHE_DIR = path.join(CACHE_ROOT, "cards");
 let COVERS_DIR = path.join(CACHE_ROOT, "covers");
@@ -55,9 +35,9 @@ function canUseDir(dir) {
   }
 }
 
-// Вызывать до первого import("../src/card.js"): тот читает SNP_CACHE_DIR один раз.
 function applyCacheConfig() {
   const cfg = readJsonQuiet(path.join(os.tmpdir(), "snp-config.json")) || {};
+  if (cfg.tokens_path) process.env.SNP_TOKENS_FILE = cfg.tokens_path;
   const desired = process.env.SNP_CACHE_DIR_OVERRIDE || cfg.cache_dir || path.join(ROOT, "cache");
   if (desired !== CACHE_ROOT && !canUseDir(desired)) {
     console.log(`[cache] нельзя писать в ${desired}, остаюсь в ${CACHE_ROOT}`);
@@ -72,7 +52,6 @@ function applyCacheConfig() {
   process.env.SNP_CACHE_DIR = desired;
 }
 
-// Демон работает долго и держит сессию; одноразовые команды — нет.
 const DAEMON_MODE = process.argv[2] === "daemon";
 
 function parseArgs(argv) {
@@ -95,22 +74,26 @@ function parseArgs(argv) {
   return out;
 }
 
+function writeFileAtomic(file, data) {
+  const tmp = `${file}.tmp`;
+  try {
+    fs.writeFileSync(tmp, data);
+    fs.renameSync(tmp, file);
+  } catch {
+    try {
+      fs.writeFileSync(file, data);
+    } catch {}
+  }
+}
+
 function writeState(patch) {
+  
+  const state = { ...patch, ts: new Date().toISOString() };
   try {
     fs.mkdirSync(CACHE_ROOT, { recursive: true });
-    let prev = {};
-    try {
-      prev = JSON.parse(fs.readFileSync(STATE_FILE, "utf8"));
-    } catch {}
-    fs.writeFileSync(
-      STATE_FILE,
-      JSON.stringify({ ...prev, ...patch, ts: new Date().toISOString() }, null, 2)
-    );
-    // Копия для Lua (плагин читает обычным чтением файла, без процессов).
-    fs.writeFileSync(
-      path.join(os.tmpdir(), "snp-state.json"),
-      JSON.stringify({ ...prev, ...patch, ts: new Date().toISOString() })
-    );
+    writeFileAtomic(STATE_FILE, JSON.stringify(state, null, 2));
+    
+    writeFileAtomic(path.join(os.tmpdir(), "snp-state.json"), JSON.stringify(state));
   } catch {}
 }
 
@@ -133,22 +116,18 @@ function dirStats(dir) {
   return { files, bytes };
 }
 
-// Размер кеша складываем в файл: Lua-бэкенд читает его без запуска процессов
-// (io.popen/os.execute из RPC-потока Millennium роняет LuaJIT).
 function writeSize() {
   try {
     fs.mkdirSync(CACHE_ROOT, { recursive: true });
     const s = dirStats(CACHE_ROOT);
-    fs.writeFileSync(SIZE_FILE, JSON.stringify(s));
-    // Копия для Lua: плагин читает её обычным чтением файла.
-    fs.writeFileSync(path.join(os.tmpdir(), "snp-size.json"), JSON.stringify(s));
+    writeFileAtomic(SIZE_FILE, JSON.stringify(s));
+    
+    writeFileAtomic(path.join(os.tmpdir(), "snp-size.json"), JSON.stringify(s));
     return s;
   } catch {
     return { files: 0, bytes: 0 };
   }
 }
-
-// --- Опрос источников (перенесён из Lua: http из RPC-потока роняет бэкенд) ---
 
 function readConfig() {
   try {
@@ -159,6 +138,24 @@ function readConfig() {
 }
 
 async function fetchJson(url, proxy, timeoutMs = 10000) {
+  
+  if (proxy && /^socks5:/i.test(proxy)) {
+    const https = await import("node:https");
+    const { SocksProxyAgent } = await import("socks-proxy-agent");
+    const agent = new SocksProxyAgent(proxy);
+    const body = await new Promise((resolve, reject) => {
+      const req = https.get(url, { agent, headers: { "User-Agent": "millennium-snp-plugin" }, timeout: timeoutMs }, (res) => {
+        const chunks = [];
+        res.on("data", (c) => chunks.push(c));
+        res.on("end", () => resolve({ status: res.statusCode, text: Buffer.concat(chunks).toString("utf8") }));
+      });
+      req.on("timeout", () => req.destroy(new Error("timeout")));
+      req.on("error", reject);
+    });
+    if (body.status !== 200) throw new Error(`HTTP ${body.status}`);
+    return JSON.parse(body.text);
+  }
+
   const opts = { signal: AbortSignal.timeout(timeoutMs), headers: { "User-Agent": "millennium-snp-plugin" } };
   if (proxy) {
     const { ProxyAgent } = await import("undici");
@@ -191,46 +188,20 @@ async function pollStatsfm(user, proxy) {
   };
 }
 
-async function pollLastfm(user, proxy) {
-  const url =
-    "https://ws.audioscrobbler.com/2.0/?method=user.getrecenttracks&format=json&limit=1" +
-    `&user=${encodeURIComponent(user)}&api_key=${LASTFM_API_KEY}`;
-  const j = await fetchJson(url, proxy);
-  if (j?.error) throw new Error(`last.fm error ${j.error}`);
-  const raw = j?.recenttracks?.track;
-  const track = Array.isArray(raw) ? raw[0] : raw;
-  if (!track) return null;
-  const images = Array.isArray(track.image) ? track.image : [];
-  const cover =
-    images.find((i) => i.size === "extralarge")?.["#text"] || images.at(-1)?.["#text"] || "";
-  return {
-    ok: true,
-    playing: track["@attr"]?.nowplaying === "true",
-    artist: track.artist?.["#text"] || track.artist || "",
-    title: track.name || "",
-    album: track.album?.["#text"] || track.album || "",
-    coverUrl: cover,
-    source: "last.fm",
-  };
-}
-
 function writeNowPlaying(data) {
   try {
     const body = JSON.stringify({ ...data, ts: Date.now() });
-    fs.writeFileSync(NOWPLAYING_FILE, body);
+    writeFileAtomic(NOWPLAYING_FILE, body);
   } catch {}
 }
 
 let lastPollError = "";
 let lastAutoKey = "";
 let lastAutoTs = 0;
-let lastTrack = null; // последний трек, который реально играл (для показа паузы)
-let idleCleanupDone = false; // витрина уже очищена в текущей паузе
+let lastTrack = null; 
+let idleCleanupDone = false; 
 
-// Переживает перезапуск демона/Steam: иначе после рестарта пауза показывается
-// как «ничего не играет». Но не дольше двух часов — иначе «пауза» висела бы
-// вечно после того, как музыку просто выключили.
-const PAUSE_MAX_AGE_MS = 1 * 30 * 1000;
+const PAUSE_MAX_AGE_MS = 30 * 60 * 1000;
 
 function loadLastTrack() {
   if (lastTrack) return;
@@ -251,11 +222,8 @@ function saveLastTrack(track) {
   } catch {}
 }
 
-// --- Автоподбор локального прокси -------------------------------------------
-// Настройки прокси в UI нет: если прямой доступ к last.fm/Steam-загрузке не
-// работает, ищем живой локальный прокси (v2rayN/clash и подобные) и ходим
-// через него. Порядок: переменные окружения -> типовые локальные порты.
-const PROXY_PORTS = [10809, 10808, 7890, 7897, 1080, 2080, 8889];
+const PROXY_PORTS = [10809, "socks5://127.0.0.1:10808", 7890, 7897, 1080, 2080, 8889];
+const SOCKS_PORT = 10808; 
 let proxyCache = { at: 0, url: null };
 
 function normalizeProxy(raw) {
@@ -291,7 +259,10 @@ async function detectProxy() {
     const v = normalizeProxy(process.env[key]);
     if (v) candidates.push(v);
   }
-  for (const port of PROXY_PORTS) candidates.push(`http://127.0.0.1:${port}`);
+  for (const port of PROXY_PORTS) {
+    
+    candidates.push(typeof port === "string" ? port : `http://127.0.0.1:${port}`);
+  }
 
   for (const url of [...new Set(candidates)]) {
     let host = "127.0.0.1";
@@ -299,7 +270,7 @@ async function detectProxy() {
     try {
       const u = new URL(url);
       host = u.hostname;
-      port = Number(u.port) || (u.protocol === "https:" ? 443 : 80);
+      port = Number(u.port) || (u.protocol === "https:" || u.protocol === "socks5:" ? 443 : 80);
     } catch {
       continue;
     }
@@ -313,7 +284,6 @@ async function detectProxy() {
   return "";
 }
 
-// Сначала напрямую, при ошибке — через прокси (если он есть).
 async function withProxyFallback(fn, proxy) {
   try {
     return await fn(null);
@@ -322,14 +292,42 @@ async function withProxyFallback(fn, proxy) {
     try {
       return await fn(proxy);
     } catch {
-      throw e1; // показываем исходную ошибку прямого запроса
+      throw e1; 
     }
   }
 }
 
-// Пауза/остановка: убираем арты бота с витрины один раз за «тихий» период.
-// Трогаем витрину только если источник реально ответил «не играет»: сетевая
-// ошибка (403/таймаут) не должна сносить арт.
+async function withProxyFirst(fn, proxy) {
+  if (proxy) {
+    try {
+      return await fn(proxy);
+    } catch {}
+  }
+  return fn(null);
+}
+
+const LB_RETRY_AFTER = 5 * 60 * 1000;
+
+let lbBlockedUntil = 0;
+let lbRetryStep = 0;
+let lbTested = false; 
+
+function lbAvailable() {
+  return Date.now() >= lbBlockedUntil;
+}
+
+function lbUnavailable() {
+  return !lbTested || !lbAvailable();
+}
+
+function lbMarkBlocked() {
+  const waits = [60_000, 120_000, 300_000, 300_000];
+  const wait = waits[Math.min(lbRetryStep, waits.length - 1)];
+  lbRetryStep++;
+  lbBlockedUntil = Date.now() + wait;
+  return wait;
+}
+
 async function clearShowcaseIfIdle(cfg, idleKnown) {
   const sc = cfg.showcase || {};
   if (!sc.enabled || idleCleanupDone || !idleKnown) return;
@@ -342,13 +340,214 @@ async function clearShowcaseIfIdle(cfg, idleKnown) {
   }
 }
 
+const itunesCoverCache = new Map();
+
+function normText(value) {
+  return String(value || "")
+    .toLowerCase()
+    .replace(/ё/g, "е")
+    .replace(/[^0-9a-zа-я]+/g, " ")
+    .trim();
+}
+
+function tokenSet(value) {
+  const n = normText(value);
+  return n ? n.split(" ") : [];
+}
+
+function hasAllTokens(hay, needle) {
+  const need = tokenSet(needle);
+  if (!need.length) return false;
+  const have = new Set(tokenSet(hay));
+  return need.every((t) => have.has(t));
+}
+
+function artistMatches(resultArtist, artists) {
+  const flat = normText(resultArtist).replace(/ /g, "");
+  return artists.some((a) => {
+    if (hasAllTokens(resultArtist, a)) return true;
+    const needle = normText(a).replace(/ /g, "");
+    return needle.length > 2 && flat.includes(needle);
+  });
+}
+
+function albumTextMatches(resultName, names) {
+  return names.some((n) => n && hasAllTokens(resultName, n));
+}
+
+function itunesArtwork(result) {
+  const url = result?.artworkUrl100 || "";
+  if (!url) return "";
+  return url.replace(/\/\d+x\d+bb\.jpg$/, "/600x600bb.jpg");
+}
+
+async function deezerTrackCover(term, proxy, artists, title) {
+  if (!proxy) return "";
+  try {
+    const j = await fetchJson(
+      `https://api.deezer.com/search?limit=15&q=${encodeURIComponent(term)}`,
+      proxy,
+      8000
+    );
+    for (const item of j?.data || []) {
+      if (!artistMatches(item?.artist?.name, artists)) continue;
+      if (title && !hasAllTokens(item?.title, title)) continue;
+      const url = item?.album?.cover_xl || item?.album?.cover_big || "";
+      if (url) return url;
+    }
+  } catch {}
+  return "";
+}
+
+async function deezerAlbumCover(term, proxy, artists, names) {
+  if (!proxy) return "";
+  try {
+    const j = await fetchJson(
+      `https://api.deezer.com/search/album?limit=15&q=${encodeURIComponent(term)}`,
+      proxy,
+      8000
+    );
+    for (const item of j?.data || []) {
+      if (!artistMatches(item?.artist?.name, artists)) continue;
+      if (!albumTextMatches(item?.title, names)) continue;
+      const url = item.cover_xl || item.cover_big || "";
+      if (url) return url;
+    }
+  } catch {}
+  return "";
+}
+
+async function yandexCover(terms, artists, names, title) {
+  for (const term of terms) {
+    try {
+      const j = await fetchJson(
+        `https://api.music.yandex.net/search?text=${encodeURIComponent(term)}&type=track&page=0`,
+        null,
+        8000
+      );
+      for (const item of j?.result?.tracks?.results || []) {
+        const artistName = (item?.artists || []).map((a) => a?.name || "").join(", ");
+        if (!artistMatches(artistName, artists)) continue;
+        const album = (item?.albums || [])[0] || {};
+        const trackName = item?.title || "";
+        const albumName = album.title || "";
+        if (title && !(hasAllTokens(trackName, title) || albumTextMatches(albumName, names))) continue;
+        const raw = album.coverUri || item?.coverUri || "";
+        if (!raw) continue;
+        return `https://${raw.replace("%%", "1000x1000")}`;
+      }
+    } catch (e) {
+      console.log(`[cover] yandex failed: ${e.message}`);
+      return "";
+    }
+  }
+  return "";
+}
+
+async function resolveCover(track, proxy) {
+  if (track.coverUrl && !/weserv\.nl|coverartarchive|archive\.org/.test(track.coverUrl)) return track;
+  const title = track.title || "";
+  const album = track.album || "";
+  const artists = (track.artist || "")
+    .split(/\s*(?:,| и | & | feat\. | feat | x | X )\s*/)
+    .map((a) => a.trim())
+    .filter(Boolean);
+  const lead = artists[0] || "";
+  if (!lead && !title) return track;
+
+  const key = `${lead}|${album}|${title}`;
+  if (itunesCoverCache.has(key)) {
+    const cached = itunesCoverCache.get(key);
+    return cached ? { ...track, coverUrl: cached } : track;
+  }
+
+  const names = [album, title].filter(Boolean);
+  const terms = [];
+  if (lead && album) terms.push(`${lead} ${album}`);
+  if (lead && title) terms.push(`${lead} ${title}`);
+
+  const yandex = await yandexCover(terms, artists, names, title);
+  if (yandex) {
+    itunesCoverCache.set(key, yandex);
+    console.log(`[cover] yandex: ${lead} — ${album || title}`);
+    return { ...track, coverUrl: yandex };
+  }
+
+  for (const term of terms) {
+    try {
+      const j = await fetchJson(
+        `https://itunes.apple.com/search?media=music&entity=album&limit=15&term=${encodeURIComponent(term)}`,
+        proxy || null,
+        8000
+      );
+      for (const r of j?.results || []) {
+        if (!artistMatches(r.artistName, artists)) continue;
+        if (!albumTextMatches(r.collectionName, names)) continue;
+        const url = itunesArtwork(r);
+        if (!url) continue;
+        itunesCoverCache.set(key, url);
+        console.log(`[cover] itunes album: ${r.artistName} — ${r.collectionName}`);
+        return { ...track, coverUrl: url };
+      }
+    } catch (e) {
+      console.log(`[cover] itunes failed: ${e.message}`);
+      break;
+    }
+  }
+
+  if (title) {
+    const term = `${lead} ${title}`.trim();
+    const url = await deezerTrackCover(term, proxy, artists, title);
+    if (url) {
+      itunesCoverCache.set(key, url);
+      console.log(`[cover] deezer track: ${term.slice(0, 40)}`);
+      return { ...track, coverUrl: url };
+    }
+  }
+
+  for (const term of terms) {
+    const url = await deezerAlbumCover(term, proxy, artists, names);
+    if (url) {
+      itunesCoverCache.set(key, url);
+      console.log(`[cover] deezer album: ${term.slice(0, 40)}`);
+      return { ...track, coverUrl: url };
+    }
+  }
+
+  if (title) {
+    try {
+      const term = `${lead} ${title}`.trim();
+      const j = await fetchJson(
+        `https://itunes.apple.com/search?media=music&entity=song&limit=15&term=${encodeURIComponent(term)}`,
+        proxy || null,
+        8000
+      );
+      for (const r of j?.results || []) {
+        if (!artistMatches(r.artistName, artists)) continue;
+        if (!hasAllTokens(r.trackName, title)) continue;
+        const url = itunesArtwork(r);
+        if (!url) continue;
+        itunesCoverCache.set(key, url);
+        console.log(`[cover] itunes song: ${r.artistName} — ${r.trackName}`);
+        return { ...track, coverUrl: url };
+      }
+    } catch {}
+  }
+
+  itunesCoverCache.set(key, "");
+  return track;
+}
+
 async function pollOnce() {
   applyCacheConfig();
   loadLastTrack();
-  const cfg = readConfig() || {};
+  const cfg = readConfig();  
+  
+  if (!cfg) return;
+  applyStatusLanguage(cfg.language);
   const proxy = await detectProxy();
   let track = null;
-  let idleKnown = false; // источник ответил «ничего не играет» (не ошибка сети)
+  let idleKnown = false; 
   if (cfg.statsfm_username) {
     try {
       track = await withProxyFallback((p) => pollStatsfm(cfg.statsfm_username, p), proxy);
@@ -358,13 +557,46 @@ async function pollOnce() {
       lastPollError = `stats.fm: ${e.message}`;
     }
   }
-  if (!track && cfg.lastfm_username) {
+  
+  if (cfg.listenbrainz_username && lbAvailable() && !(track && track.playing)) {
     try {
-      track = await withProxyFallback((p) => pollLastfm(cfg.lastfm_username, p), proxy);
-      lastPollError = "";
-      idleKnown = true;
+      const { pollListenbrainz } = await import("../src/listenbrainz.js");
+      const socks = `socks5://127.0.0.1:${SOCKS_PORT}`;
+      const candidates = [];
+      if (await tcpAlive("127.0.0.1", SOCKS_PORT)) candidates.push(socks);
+      if (proxy && proxy !== socks) candidates.push(proxy);
+      candidates.push(""); 
+      let lb = null;
+      let lastErr = null;
+      for (const p of candidates) {
+        try {
+          lb = await pollListenbrainz(cfg.listenbrainz_username, fetchJson, p);
+          lastErr = null;
+          if (p !== proxy && p) console.log(`[proxy] LB via ${p}`);
+          break;
+        } catch (e) {
+          lastErr = e;
+        }
+      }
+      if (lastErr) throw lastErr;
+      lbTested = true;
+      if (lb && (lb.playing || !track)) track = lb;
+      if (lb) {
+        lastPollError = "";
+        idleKnown = true;
+        lbRetryStep = 0; 
+      } else if (!cfg.statsfm_username) {
+        idleKnown = true; 
+      }
     } catch (e) {
-      lastPollError = `last.fm: ${e.message}`;
+      
+      lbTested = true;
+      if (/timeout|aborted|ECONN|ETIMEDOUT|EHOSTUNREACH|ECONNRESET|JSON/i.test(String(e?.message))) {
+        const wait = lbMarkBlocked();
+        console.log(`[daemon] ListenBrainz unavailable (${e.message}), retry in ${Math.round(wait / 60000)} min`);
+      } else if (!track) {
+        lastPollError = `ListenBrainz: ${e.message}`;
+      }
     }
   }
   if (track && track.playing) {
@@ -373,34 +605,28 @@ async function pollOnce() {
     }
     lastTrack = track;
   }
-
-  // Если источник ответил «ничего не играет», но трек был — показываем паузу,
-  // а не пустоту. Ошибку сети (403 и т.п.) за паузу не выдаём.
-  let display = track;
-  if (!display && idleKnown && lastTrack) {
-    display = { ...lastTrack, playing: false };
-  }
+  
+  let display = track && track.playing ? track : null;
   if (!display) {
-    writeNowPlaying({ ok: false, error: lastPollError || "nothing playing" });
-    await applyStatus(null);
+    writeNowPlaying({ ok: false, error: idleKnown ? "nothing playing" : (lastPollError || "nothing playing") });
+    
+    if (idleKnown) await applyStatus(null, cfg.status_enabled !== false);
     await clearShowcaseIfIdle(cfg, idleKnown);
+    lastAutoKey = "";
+    lastAutoTs = 0;
     return;
+  }
+  
+  if (display && !display.coverUrl) {
+    display = await resolveCover(display, proxy);
   }
 
   writeNowPlaying(display);
-  await applyStatus(display);
+  await applyStatus(display, cfg.status_enabled !== false);
 
   const sc = cfg.showcase || {};
-  if (!display.playing) {
-    // Пауза или остановка: статус уже снят, витрину чистим один раз за паузу.
-    lastAutoKey = "";
-    lastAutoTs = 0;
-    await clearShowcaseIfIdle(cfg, idleKnown);
-    return;
-  }
   idleCleanupDone = false;
-
-  // Авто-заливка витрины по смене трека/альбома.
+  
   if (sc.enabled) {
     const dedup = sc.dedup === "track" ? "track" : "album";
     const key = dedup === "album"
@@ -429,17 +655,12 @@ async function pollOnce() {
 }
 
 async function withSteam(fn) {
-  if (!fs.existsSync(TOKENS_FILE)) {
-    throw new Error("tokens.json не найден: сначала залогинься через бот (start-bot.bat)");
-  }
   const mod = await ensureSession();
 
   try {
     return await fn(mod.community);
   } finally {
-    // Демон живёт постоянно: держим сессию, чтобы не рвать статус «Играет в …»
-    // и не логиниться заново на каждую операцию. Одноразовые CLI-команды
-    // (upload/cleanup из консоли) по-прежнему отключаются после работы.
+    
     if (!DAEMON_MODE) {
       try {
         mod.client.logOff();
@@ -448,9 +669,6 @@ async function withSteam(fn) {
   }
 }
 
-// --- Постоянная Steam-сессия ------------------------------------------------
-// Нужна, чтобы держать статус «Играет в …» между заливками: gamesPlayed живёт
-// только пока клиент в сети. В демоне логинимся один раз и переиспользуем.
 let sessionMod = null;
 let sessionPromise = null;
 
@@ -460,10 +678,7 @@ async function ensureSession() {
     sessionPromise = (async () => {
       const mod = await import("../src/steam.js");
       await mod.login();
-
-      // steamcommunity по умолчанию использует request.defaults({forever: true}) —
-      // keep-alive агент, который переиспользует TLS-сессию. Steam на такое
-      // отвечает EPROTO "invalid session id". Подменяем на агент без кеша сессий.
+      
       try {
         const agent = new https.Agent({ keepAlive: false, maxCachedSessions: 0 });
         mod.community.request = mod.community.request.defaults({ forever: false, agent });
@@ -483,8 +698,7 @@ async function ensureSession() {
       }
 
       sessionMod = mod;
-      // Диагностика: Steam может блокировать смену «играю» из второй сессии,
-      // пока в клиенте запущена игра. Событие покажет это в логе.
+      
       try {
         mod.client.on("playingState", (blocked, appid) => {
           console.log(`[steam] playingState blocked=${blocked} appid=${appid}`);
@@ -499,11 +713,24 @@ async function ensureSession() {
   return sessionPromise;
 }
 
-// --- Статус «Играет в …» ----------------------------------------------------
-const STATUS_TEMPLATE = process.env.STATUS_TEMPLATE || "Слушаю {title} • {artist}";
+const STATUS_TEMPLATES = {
+  ru: "Слушаю {title} • {artist}",
+  en: "Listening to {title} • {artist}",
+};
+let STATUS_TEMPLATE = process.env.STATUS_TEMPLATE || STATUS_TEMPLATES.ru;
 let lastStatusText = null;
 let lastStatusAt = 0;
 let lastStatusFailAt = 0;
+
+function applyStatusLanguage(language) {
+  if (process.env.STATUS_TEMPLATE) return;
+  const code = String(language || "").toLowerCase().slice(0, 2) === "ru" ? "ru" : "en";
+  const next = STATUS_TEMPLATES[code];
+  if (next === STATUS_TEMPLATE) return;
+  STATUS_TEMPLATE = next;
+  lastStatusText = null;
+  lastStatusAt = 0;
+}
 
 function formatStatus(track) {
   return STATUS_TEMPLATE
@@ -513,8 +740,19 @@ function formatStatus(track) {
     .trim();
 }
 
-async function applyStatus(track) {
-  if (!track || !track.title || track.playing === false) {
+async function applyStatus(track, enabled = true) {
+  
+  if (!enabled) {
+    if (lastStatusText === null || !sessionMod) return;
+    try {
+      sessionMod.clearNowPlaying();
+      lastStatusText = null;
+      lastStatusAt = 0;
+      console.log("[status] cleared (disabled)");
+    } catch {}
+    return;
+  }
+  if (!track || !track.title) {
     if (lastStatusText === null || !sessionMod) return;
     try {
       sessionMod.clearNowPlaying();
@@ -529,15 +767,14 @@ async function applyStatus(track) {
     const text = formatStatus(track);
     if (!text) return;
     const now = Date.now();
-    // Переотправляем раз в минуту: локальный клиент Steam периодически шлёт
-    // своё состояние и может затереть статус из второй сессии.
+    
     if (text === lastStatusText && now - lastStatusAt < 60000) return;
     mod.setNowPlayingText(text);
     lastStatusText = text;
     lastStatusAt = now;
     console.log(`[status] ${text}`);
   } catch (e) {
-    // Не спамим лог, если Steam/токен недоступны: пробуем раз в минуту.
+    
     if (Date.now() - lastStatusFailAt > 60000) {
       lastStatusFailAt = Date.now();
       console.log(`[status] failed: ${e.message}`);
@@ -546,18 +783,15 @@ async function applyStatus(track) {
 }
 
 async function applyShowcaseEnv(a) {
-  // config.js читает эти переменные при импорте; ставим до dynamic import.
+  
   if (a.type) process.env.SHOWCASE_TYPE = String(a.type);
   if (a.stretch) process.env.SHOWCASE_STRETCH = String(a.stretch);
   if (a.slot !== undefined) process.env.SHOWCASE_SLOT = String(a.slot);
   if (a.dedup) process.env.SHOWCASE_DEDUP = String(a.dedup);
-  // Прокси для загрузки файла на UGC-ingest (см. src/showcase.js) определяется
-  // автоматически: первый живой локальный прокси. Нет прокси — идём напрямую,
-  // showcase.js при обрыве TLS сам откатится на прямое соединение.
+  
   process.env.SNP_PROXY = await detectProxy();
 }
 
-// Steam/TLS иногда падает на EPROTO "invalid session id" — повторяем операцию.
 async function withTlsRetry(fn, attempts = 3) {
   for (let i = 0; ; i++) {
     try {
@@ -575,7 +809,14 @@ async function withTlsRetry(fn, attempts = 3) {
   }
 }
 
-async function cmdUpload(a) {
+let artworkChain = Promise.resolve();
+function artworkOp(fn) {
+  const run = artworkChain.then(fn, fn);
+  artworkChain = run.then(() => {}, () => {});
+  return run;
+}
+
+async function cmdUploadNow(a) {
   let p = a;
   if (a.json && typeof a.json === "string") {
     try {
@@ -595,9 +836,7 @@ async function cmdUpload(a) {
   const type = parseInt(p.type || "22", 10) === 13 ? 13 : 22;
   const slot = parseInt(p.slot || "0", 10) || 0;
   const dedup = p.dedup === "track" ? "track" : "album";
-
-  // Путь кеша мог появиться в конфиге после старта демона — применяем до
-  // первого импорта card.js (он читает SNP_CACHE_DIR один раз).
+  
   applyCacheConfig();
 
   const { getCard } = await import("../src/card.js");
@@ -627,13 +866,14 @@ async function cmdUpload(a) {
 
   console.log(JSON.stringify(result));
   writeState({ action: "upload", ok: true, error: null, ...result, key: albumKey, title, artist });
-  // Обновляем размер кеша сразу: авто-заливка идёт мимо очереди команд,
-  // где writeSize вызывается в finally.
+  
   writeSize();
   return result;
 }
 
-async function cmdCleanup() {
+const cmdUpload = (a) => artworkOp(() => cmdUploadNow(a));
+
+async function cmdCleanupNow() {
   const showcase = await import("../src/showcase.js");
   const removedCount = await withTlsRetry(() =>
     withSteam(async (community) => {
@@ -653,10 +893,7 @@ async function cmdCleanup() {
   writeState({ action: "cleanup", ok: true, error: null, removed: removedCount });
 }
 
-// --- Демон: единственный процесс, который трогает Steam и кеш ---------------
-// Lua-бэкенд Millennium не может безопасно запускать процессы из RPC-потока
-// (access violation), поэтому UI только пишет файл-команду, а исполняет её
-// этот демон. Стартует он один раз из on_load.
+const cmdCleanup = () => artworkOp(() => cmdCleanupNow());
 
 const CMD_FILE = path.join(os.tmpdir(), "snp-cmd.json");
 const PID_FILE = path.join(os.tmpdir(), "snp-daemon.pid");
@@ -666,8 +903,6 @@ const PLUGIN_BEAT_FILE = path.join(os.tmpdir(), "snp-plugin.beat");
 const CONFIG_FILE = path.join(os.tmpdir(), "snp-config.json");
 const NOWPLAYING_FILE = path.join(os.tmpdir(), "snp-nowplaying.json");
 const LASTTRACK_FILE = path.join(os.tmpdir(), "snp-lasttrack.json");
-
-const LASTFM_API_KEY = "e0fecb0af5822e8ac426410cd8171851";
 
 function readNum(file) {
   try {
@@ -686,12 +921,20 @@ function readCommand() {
   }
 }
 
+function readBuildId() {
+  try {
+    return fs.readFileSync(path.join(os.tmpdir(), "snp-build.txt"), "utf8").trim();
+  } catch {
+    return "";
+  }
+}
+
 async function runCommand(c) {
   const params = c.params || {};
   if (c.cmd === "upload") return cmdUpload(params);
   if (c.cmd === "cleanup") return cmdCleanup();
   if (c.cmd === "status") {
-    // Служебная команда: выставить/снять статус «Играет в …» из живого демона.
+    
     const mod = await ensureSession();
     if (params.text) {
       mod.setNowPlayingText(String(params.text));
@@ -704,7 +947,7 @@ async function runCommand(c) {
     return;
   }
   if (c.cmd === "persona") {
-    // Диагностика: что Steam знает о нашем «играю» (это видят друзья).
+    
     const mod = await ensureSession();
     const id = mod.client.steamID ? mod.client.steamID.getSteamID64() : "";
     const p = mod.client.users && id ? mod.client.users[id] : null;
@@ -734,17 +977,55 @@ async function runCommand(c) {
   }
 }
 
-async function startDaemon() {
-  // Путь кеша берём из конфига плагина до первого импорта card.js.
-  applyCacheConfig();
+function setupDaemonLog() {
+  const file = path.join(os.tmpdir(), "snp-daemon.log");
+  try {
+    if (fs.statSync(file).size > 2 * 1024 * 1024) fs.truncateSync(file, 0);
+  } catch {}
+  const stream = fs.createWriteStream(file, { flags: "a" });
+  const write = (...args) => {
+    const line = args
+      .map((a) => {
+        if (typeof a === "string") return a;
+        if (a instanceof Error) return a.stack || a.message;
+        return String(a);
+      })
+      .join(" ");
+    stream.write(line + "\n");
+  };
+  console.log = write;
+  console.error = write;
+  console.warn = write;
+}
 
-  // Один экземпляр на систему.
+let steamCheck = { at: 0, running: false };
+function steamIsRunning() {
+  if (Date.now() - steamCheck.at < 30000) return Promise.resolve(steamCheck.running);
+  return new Promise((resolve) => {
+    execFile("tasklist.exe", ["/FI", "IMAGENAME eq steam.exe", "/NH"], { windowsHide: true }, (err, out) => {
+      steamCheck = { at: Date.now(), running: !err && /steam\.exe/i.test(out) };
+      resolve(steamCheck.running);
+    });
+  });
+}
+
+async function startDaemon() {
+  setupDaemonLog();
+  applyCacheConfig();
+  
+  process.on("uncaughtException", (e) => {
+    console.log(`[daemon] uncaught: ${e.message}`);
+  });
+  process.on("unhandledRejection", (e) => {
+    console.log(`[daemon] unhandled: ${String(e)}`);
+  });
+  
   try {
     const pid = parseInt(fs.readFileSync(PID_FILE, "utf8"), 10);
     if (pid && pid !== process.pid) {
       try {
-        process.kill(pid, 0); // процесс жив -> второй демон не нужен
-        return new Promise(() => {});
+        process.kill(pid, 0); 
+        process.exit(0);
       } catch {}
     }
   } catch {}
@@ -761,20 +1042,58 @@ async function startDaemon() {
   };
   beat();
   setInterval(beat, 5000);
+  
+  const buildId = readBuildId();
+  if (buildId) {
+    setInterval(() => {
+      const current = readBuildId();
+      if (!current || current === buildId) return;
+      console.log("[daemon] build changed, restarting");
+      
+      setTimeout(() => {
+        try {
+          fs.rmSync(PID_FILE, { force: true });
+        } catch {}
+        try {
+          let out = "ignore";
+          try {
+            out = fs.openSync(path.join(os.tmpdir(), "snp-daemon.log"), "a");
+          } catch {}
+          const child = spawn(process.execPath, process.argv.slice(1), {
+            detached: true,
+            windowsHide: true,
+            stdio: ["ignore", out, out],
+            env: process.env,
+          });
+          child.unref();
+        } catch (e) {
+          console.log(`[daemon] respawn failed: ${e.message}`);
+        }
+        process.exit(0);
+      }, 700);
+    }, 5000);
+  }
+  
+  let polling = false;
+  const runPoll = () => {
+    if (polling) return;
+    polling = true;
+    pollOnce()
+      .catch((e) => console.log(`[daemon] poll failed: ${e.message}`))
+      .finally(() => {
+        polling = false;
+      });
+  };
+  setInterval(runPoll, 15000);
+  runPoll();
 
-  // Опрос источников и авто-заливка: сеть живёт здесь, а не в Lua.
-  setInterval(() => {
-    pollOnce().catch((e) => console.log(`[daemon] poll failed: ${e.message}`));
-  }, 15000);
-  pollOnce().catch(() => {});
-
+  let lastStaleBeatLog = 0;
   let lastId = readCommand()?.id || "";
   let busy = false;
 
   setInterval(async () => {
     if (busy) return;
-    // Сначала доделываем висящую команду (например, cleanup при выгрузке),
-    // и только потом выходим.
+    
     const c = readCommand();
     if (c && c.id && c.id !== lastId) {
       lastId = c.id;
@@ -798,11 +1117,17 @@ async function startDaemon() {
       } catch {}
       process.exit(0);
     }
-    // Steam закрыли (плагин перестал слать heartbeat) — чистим витрину,
-    // если включено, снимаем статус и выходим. Порог 90 с: перезагрузка
-    // Steam UI кратковременно останавливает heartbeat, но не настолько.
+    
     const pluginBeat = readNum(PLUGIN_BEAT_FILE);
-    if (pluginBeat && Date.now() - pluginBeat > 90000) {
+    if (pluginBeat && Date.now() - pluginBeat > 10 * 60 * 1000) {
+      if (await steamIsRunning()) {
+        const now = Date.now();
+        if (!lastStaleBeatLog || now - lastStaleBeatLog > 60000) {
+          lastStaleBeatLog = now;
+          console.log("[daemon] plugin beat stale but Steam still running, continuing");
+        }
+        return;
+      }
       const cfg = readConfig() || {};
       try {
         if (sessionMod) sessionMod.clearNowPlaying();
@@ -827,7 +1152,7 @@ async function startDaemon() {
   }, 1500);
 
   writeSize();
-  // Держим процесс живым, пока не прикажут выйти.
+  
   return new Promise(() => {});
 }
 
@@ -866,11 +1191,11 @@ async function main() {
 
 main()
   .then(async (res) => {
-    // Демон живёт постоянно — выходить не нужно.
+    
     if (res === "daemon" || process.argv.includes("daemon")) return;
-    // Обновляем размер кеша перед выходом: Lua читает его без спавна процессов.
+    
     writeSize();
-    // steam-user держит сокет; для одноразового скрипта просто выходим.
+    
     setTimeout(() => process.exit(0), 300);
   })
   .catch((e) => {
