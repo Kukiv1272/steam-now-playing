@@ -1,13 +1,12 @@
-v1.3.4 — covers for messy YouTube Music titles
+v1.3.5 — cover search understands every script
 
-YouTube Music often names tracks awkwardly: "Artist - Track (album 2026)",
-"Original / Cover - (cover)". The cover search used the raw title, so
-nothing matched and the showcase kept showing the PREVIOUS track's card.
+Title/artist comparison for cover lookup kept only Latin, Cyrillic,
+digits and a hand-picked list of Asian ranges (hangul, kana, CJK).
+Greek, Arabic, Hebrew, Thai, Hindi, Vietnamese, Polish, Turkish,
+Czech and others normalized to mush or empty strings, so covers for
+such tracks were never found (diacritics were also cut mid-word:
+"małżeństwo" -> "ma e stwo").
 
-Cover lookup now runs on cleaned title variants: bracket annotations
-((cover), (feat...)) are stripped, a duplicated artist prefix is removed,
-and "X / Y" is tried as two separate names. Plain titles are unchanged.
-Verified live: "MellSher - Татухи (БАР-2, альбом 2026)" now finds its
-Yandex Music cover.
-
-Also synced the bundled daemon copy (scripts/plugin-showcase.js).
+The comparison now keeps letters, digits and combining marks of ALL
+scripts (Unicode property classes). Plain Latin/Cyrillic behavior is
+unchanged. Also synced the bundled daemon copy.
