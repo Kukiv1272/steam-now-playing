@@ -1,11 +1,13 @@
-v1.3.2 — no broken character in long statuses
+v1.3.3 — covers for Korean/Japanese/Chinese track names
 
-Steam truncates the "Playing ..." game name (game_extra_info) by BYTES
-(~64), without respecting UTF-8 character boundaries. Cyrillic letters
-are 2 bytes each and "•" is 3, so a long status was cut in the middle
-of a letter and the profile showed a diamond replacement character
-instead of the artist name.
+Cover search results (Yandex Music / iTunes / Deezer) are verified
+against the track's artist and album/title. The text normalization
+stripped everything except Latin, Cyrillic and digits — so a CJK
+title normalized to an empty string, the comparison always failed,
+and every found cover was rejected. Such tracks never got a cover.
 
-The bot now truncates the status itself at a character boundary with a
-safety margin: no half-letters ever reach Steam. Long names are still
-shortened (that's Steam's hard limit), but always cleanly.
+Korean (hangul, jungbun), kana and CJK ideographs are now kept in
+the comparison (separators like "・" still fold to spaces). Verified
+live: an iTunes cover was found and uploaded for a Korean track.
+
+Also synced the bundled daemon copy (scripts/plugin-showcase.js).
