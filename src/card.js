@@ -13,8 +13,8 @@ import { t } from "./i18n.js";
 //   uploaded with fake dims (image_width=999999, image_height=1) so Steam
 //   stretches it full-width.
 // - vertical (SHOWCASE_STRETCH=vertical): tall 630x1200, cover on top / text
-//   below, uploaded with image_width=1, image_height=999999 so Steam stretches
-//   it to the full showcase height.
+//   below, uploaded with its real dims so Steam fits it to the showcase
+//   height (fake 1x999999 made Steam compute a ~0px width — empty slot).
 // Covers are cached on disk (cache/covers/<hash>.img), generated cards too
 // (cache/cards/<hash>.png) — repeated tracks reuse cached files.
 

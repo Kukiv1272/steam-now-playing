@@ -1,12 +1,13 @@
-v1.3.5 — cover search understands every script
+v1.3.6 — vertical showcase no longer collapses
 
-Title/artist comparison for cover lookup kept only Latin, Cyrillic,
-digits and a hand-picked list of Asian ranges (hangul, kana, CJK).
-Greek, Arabic, Hebrew, Thai, Hindi, Vietnamese, Polish, Turkish,
-Czech and others normalized to mush or empty strings, so covers for
-such tracks were never found (diacritics were also cut mid-word:
-"małżeństwo" -> "ma e stwo").
+With SHOWCASE_STRETCH=vertical the card was uploaded with fake dimensions
+(1x999999) so Steam would "stretch it to full height". In practice Steam
+fits the image to the slot height and derives the width from the declared
+aspect ratio: 506px * 1/999999 ~= 0px, so the showcase slot rendered empty
+(the profile HTML literally said max-width: 0px).
 
-The comparison now keeps letters, digits and combining marks of ALL
-scripts (Unicode property classes). Plain Latin/Cyrillic behavior is
-unchanged. Also synced the bundled daemon copy.
+The vertical card (630x1200) is now uploaded with its real dimensions and
+shows in full. Verified live against a profile: the slot now serves the
+complete card (cover on top, title/artist/album below).
+
+Also synced the bundled daemon copy (scripts/plugin-showcase.js).

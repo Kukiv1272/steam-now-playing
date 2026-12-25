@@ -72,10 +72,10 @@ export async function uploadShowcaseArtwork(community, buffer) {
     data.image_width = "999999";
     data.image_height = "1";
   } else if (config.showcase.stretch === "vertical") {
-    // Вертикальный вариант: "очень высокая" картинка — Steam растягивает
-    // её на всю высоту блока витрины
-    data.image_width = "1";
-    data.image_height = "999999";
+    // Заявляем реальные размеры: Steam подгоняет картинку по высоте слота, и
+    // с фиктивными 1x999999 он вычислял ширину ~0px — слот был пустым
+    data.image_width = String(config.showcase.width);
+    data.image_height = String(config.showcase.height);
   } else {
     data.image_width = String(config.showcase.width);
     data.image_height = String(config.showcase.height);
